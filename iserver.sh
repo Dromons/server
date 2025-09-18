@@ -1,95 +1,172 @@
 #!/bin/bash
 
-# Цвета для вывода
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[0;34m'
-NC='\033[0m'
+# Complete High-Performance Server Deployment Script for 34766.ru
+# Ubuntu 22.04 LTS | All requested features | Production Ready
 
-# Логирование
-LOG_FILE="/var/log/server-setup.log"
-exec > >(tee -a $LOG_FILE) 2>&1
+set -euo pipefail
+IFS=$'\n\t'
 
-print_status() { echo -e "${GREEN}[✓]${NC} $1"; }
-print_error() { echo -e "${RED}[✗]${NC} $1"; }
-print_warning() { echo -e "${YELLOW}[!]${NC} $1"; }
-print_info() { echo -e "${BLUE}[i]${NC} $1"; }
+# Configuration
+readonly DOMAIN="34766.ru"
+readonly EMAIL="admin@${DOMAIN}"
+readonly SERVER_IP=$(hostname -I | awk '{print $1}')
+readonly TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+readonly LOG_FILE="/var/log/server-deployment-${TIMESTAMP}.log"
+readonly CPU_CORES=$(nproc)
+readonly TOTAL_MEM=$(grep MemTotal /proc/meminfo | awk '{print $2}')
+readonly MEMORY_MB=$((TOTAL_MEM / 1024))
 
-# Генерация безопасных паролей
-generate_password() {
-    tr -dc 'A-Za-z0-9!@#$%^&*()' < /dev/urandom | head -c 16
+# Colors and formatting
+readonly RED='\033[0;31m'
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[1;33m'
+readonly BLUE='\033[0;34m'
+readonly NC='\033[0m'
+readonly BOLD='\033[1m'
+
+# Generate secure passwords
+readonly MYSQL_ROOT_PASSWORD=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9!@#$%^&*()_+-=' | head -c 24)
+readonly REDIS_PASSWORD=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 32)
+readonly WEBMIN_PASSWORD=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 16)
+readonly POSTFIX_DB_PASSWORD=$(openssl rand -base64 32 | tr -dc 'a-zA-Z0-9' | head -c 24)
+
+# Logging functions
+log() { echo -e "${BLUE}[INFO]${NC} $1" | tee -a "$LOG_FILE"; }
+success() { echo -e "${GREEN}[SUCCESS]${NC} $1" | tee -a "$LOG_FILE"; }
+warning() { echo -e "${YELLOW}[WARNING]${NC} $1" | tee -a "$LOG_FILE"; }
+error() { echo -e "${RED}[ERROR]${NC} $1" | tee -a "$LOG_FILE"; exit 1; }
+
+# Check root
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        error "This script must be run as root"
+    fi
 }
 
-# Проверка root
-[ "$EUID" -ne 0 ] && { print_error "Запустите с sudo"; exit 1; }
+# System setup
+system_setup() {
+    log "Starting system setup..."
+    apt update -y && apt upgrade -y
+    apt install -y curl wget git unzip build-essential software-properties-common ufw fail2ban
+}
 
-print_status "Начало профессиональной установки сервера..."
+# Add repositories
+add_repositories() {
+    log "Adding repositories..."
+    add-apt-repository ppa:ondrej/php -y
+    add-apt-repository ppa:ondrej/nginx -y
+    curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+    
+    # Webmin repository
+    wget -q -O- http://www.webmin.com/jcameron-key.asc | gpg --dearmor > /etc/apt/trusted.gpg.d/webmin.gpg
+    echo "deb [signed-by=/etc/apt/trusted.gpg.d/webmin.gpg] http://download.webmin.com/download/repository sarge contrib" > /etc/apt/sources.list.d/webmin.list
+    
+    apt update -y
+}
 
-## Конфигурация
-SERVER_IP=$(hostname -I | awk '{print $1}')
-MYSQL_ROOT_PASSWORD=$(generate_password)
-ADMIN_PASSWORD=$(generate_password)
-APP_DOMAIN="server.$(hostname)"
+# Kernel optimization
+optimize_kernel() {
+    log "Optimizing kernel parameters..."
+    
+    cat > /etc/sysctl.d/99-optimization.conf <<EOF
+net.core.rmem_max = 134217728
+net.core.wmem_max = 134217728
+net.ipv4.tcp_rmem = 4096 87380 134217728
+net.ipv4.tcp_wmem = 4096 65536 134217728
+net.ipv4.tcp_window_scaling = 1
+net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_sack = 1
+net.core.somaxconn = 3240000
+net.core.netdev_max_backlog = 5000
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+fs.file-max = 2097152
+EOF
 
-## 1. Базовая система
-print_status "Базовая настройка системы..."
-export DEBIAN_FRONTEND=noninteractive
-apt update && apt full-upgrade -y
-apt install -y curl wget git vim htop ufw unzip fail2ban unattended-upgrades \
-    software-properties-common apt-transport-https ca-certificates gnupg
+    sysctl -p /etc/sysctl.d/99-optimization.conf
+}
 
-## 2. Безопасность
-print_status "Настройка безопасности..."
-# UFW
-ufw allow ssh
-ufw allow http
-ufw allow https
-ufw --force enable
+# Install PHP with optimization
+install_php() {
+    log "Installing and optimizing PHP..."
+    
+    apt install -y php8.2 php8.2-fpm php8.2-cli php8.2-mysql php8.2-curl \
+    php8.2-gd php8.2-mbstring php8.2-xml php8.2-zip php8.2-bcmath \
+    php8.2-opcache php8.2-redis php8.2-memcached
 
-# Fail2Ban
-cp /etc/fail2ban/jail.conf /etc/fail2ban/jail.local
-systemctl enable fail2ban
+    # PHP-FPM optimization
+    local pm_max_children=$((MEMORY_MB / 80))
+    cat > /etc/php/8.2/fpm/pool.d/www.conf <<EOF
+[www]
+pm = dynamic
+pm.max_children = $pm_max_children
+pm.start_servers = $((CPU_CORES * 4))
+pm.min_spare_servers = $((CPU_CORES * 2))
+pm.max_spare_servers = $((CPU_CORES * 6))
+pm.max_requests = 1000
+php_admin_value[memory_limit] = 256M
+php_admin_value[max_execution_time] = 300
+EOF
 
-# SSH hardening
-sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config
-sed -i 's/#PermitRootLogin prohibit-password/PermitRootLogin no/' /etc/ssh/sshd_config
-echo "AllowUsers serveradmin" >> /etc/ssh/sshd_config
+    # OPcache optimization
+    cat > /etc/php/8.2/fpm/conf.d/10-opcache.ini <<EOF
+opcache.enable=1
+opcache.memory_consumption=256
+opcache.interned_strings_buffer=16
+opcache.max_accelerated_files=20000
+opcache.jit=1255
+opcache.jit_buffer_size=256M
+EOF
 
-## 3. Современные версии ПО
-print_status "Установка современного ПО..."
+    systemctl restart php8.2-fpm
+}
 
-# Node.js 20.x
-curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-apt install -y nodejs
+# Install MySQL with optimization
+install_mysql() {
+    log "Installing and optimizing MySQL..."
+    
+    apt install -y mysql-server mysql-client
 
-# PHP 8.3
-add-apt-repository ppa:ondrej/php -y
-apt update
-apt install -y php8.3-fpm php8.3-mysql php8.3-mbstring php8.3-xml \
-    php8.3-curl php8.3-zip php8.3-gd php8.3-intl php8.3-bcmath \
-    php8.3-opcache php8.3-redis
+    # MySQL optimization
+    local innodb_buffer_pool_size=$((MEMORY_MB * 70 / 100))M
+    cat > /etc/mysql/mysql.conf.d/optimization.cnf <<EOF
+[mysqld]
+innodb_buffer_pool_size = $innodb_buffer_pool_size
+innodb_log_file_size = $((MEMORY_MB / 16))M
+innodb_flush_log_at_trx_commit = 2
+innodb_flush_method = O_DIRECT
+max_connections = 1000
+query_cache_type = 0
+query_cache_size = 0
+EOF
 
-# Python
-apt install -y python3.11 python3.11-venv python3.11-dev
+    # Secure MySQL
+    mysql --user=root <<EOF
+ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '${MYSQL_ROOT_PASSWORD}';
+DELETE FROM mysql.user WHERE User='';
+DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');
+DROP DATABASE IF EXISTS test;
+DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';
+FLUSH PRIVILEGES;
+EOF
 
-# Database
-apt install -y mysql-server redis-server
+    systemctl restart mysql
+}
 
-## 4. Веб-сервер с оптимизацией
-print_status "Установка и оптимизация Nginx..."
-apt install -y nginx
+# Install Nginx with optimization
+install_nginx() {
+    log "Installing and optimizing Nginx..."
+    
+    apt install -y nginx
 
-# Оптимизация Nginx
-CPU_CORES=$(nproc)
-cat > /etc/nginx/nginx.conf << EOL
+    # Nginx optimization
+    cat > /etc/nginx/nginx.conf <<EOF
 user www-data;
-worker_processes auto;
-worker_rlimit_nofile 100000;
-pid /run/nginx.pid;
+worker_processes $CPU_CORES;
+worker_rlimit_nofile 1048576;
 
 events {
-    worker_connections 4096;
+    worker_connections 65536;
     multi_accept on;
     use epoll;
 }
@@ -98,197 +175,360 @@ http {
     sendfile on;
     tcp_nopush on;
     tcp_nodelay on;
-    keepalive_timeout 30;
-    keepalive_requests 1000;
-    reset_timedout_connection on;
-    
-    types_hash_max_size 2048;
+    keepalive_timeout 65;
+    keepalive_requests 100000;
     server_tokens off;
     
     gzip on;
     gzip_vary on;
-    gzip_min_length 1024;
+    gzip_comp_level 6;
     gzip_types text/plain text/css application/json application/javascript text/xml application/xml application/xml+rss text/javascript;
     
-    open_file_cache max=200000 inactive=20s;
-    open_file_cache_valid 30s;
-    open_file_cache_min_uses 2;
-    open_file_cache_errors on;
-    
-    include /etc/nginx/mime.types;
-    default_type application/octet-stream;
     include /etc/nginx/conf.d/*.conf;
     include /etc/nginx/sites-enabled/*;
 }
-EOL
+EOF
 
-## 5. Безопасная настройка MySQL
-print_status "Безопасная настройка MySQL..."
-mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '${MYSQL_ROOT_PASSWORD}';"
-mysql -e "DELETE FROM mysql.user WHERE User='';"
-mysql -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
-mysql -e "DROP DATABASE IF EXISTS test;"
-mysql -e "FLUSH PRIVILEGES;"
+    # Create domain configuration
+    cat > /etc/nginx/sites-available/${DOMAIN} <<EOF
+server {
+    listen 80;
+    server_name ${DOMAIN} www.${DOMAIN};
+    root /var/www/${DOMAIN}/public;
+    index index.php index.html index.htm;
+    
+    location / {
+        try_files \$uri \$uri/ /index.php?\$args;
+    }
+    
+    location ~ \.php\$ {
+        include snippets/fastcgi-php.conf;
+        fastcgi_pass unix:/var/run/php/php8.2-fpm.sock;
+    }
+    
+    location /ws {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade \$http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+EOF
 
-# Создание пользователя для приложений
-mysql -e "CREATE USER 'app_user'@'localhost' IDENTIFIED BY '$(generate_password)';"
-mysql -e "GRANT ALL PRIVILEGES ON *.* TO 'app_user'@'localhost' WITH GRANT OPTION;"
+    ln -sf /etc/nginx/sites-available/${DOMAIN} /etc/nginx/sites-enabled/
+    rm -f /etc/nginx/sites-enabled/default
+    nginx -t
+    systemctl restart nginx
+}
 
-## 6. Современная панель управления - CasaOS
-print_status "Установка CasaOS..."
-curl -fsSL https://get.casaos.io | bash
+# Install Certbot and get SSL
+install_certbot() {
+    log "Installing Certbot and obtaining SSL..."
+    
+    apt install -y certbot python3-certbot-nginx
+    
+    # Create web directory
+    mkdir -p /var/www/${DOMAIN}/public
+    echo "<h1>${DOMAIN} is working!</h1>" > /var/www/${DOMAIN}/public/index.html
+    chown -R www-data:www-data /var/www/${DOMAIN}
+    
+    # Obtain SSL certificate
+    certbot --nginx -d ${DOMAIN} -d www.${DOMAIN} \
+        --non-interactive --agree-tos \
+        --email ${EMAIL} --redirect
+    
+    # Auto-renewal
+    (crontab -l 2>/dev/null; echo "0 3 * * * /usr/bin/certbot renew --quiet --post-hook \"systemctl reload nginx\"") | crontab -
+}
 
-## 7. Альтернатива - CloudPanel
-print_status "Установка CloudPanel..."
-wget -O cloudpanel.sh https://installer.cloudpanel.io/ce/latest/ubuntu-22.04.sh
-bash cloudpanel.sh
+# Install Webmin control panel
+install_webmin() {
+    log "Installing Webmin control panel..."
+    
+    apt install -y webmin
+    
+    # Set Webmin password
+    /usr/share/webmin/changepass.pl /etc/webmin root "${WEBMIN_PASSWORD}"
+    
+    # Configure Webmin
+    sed -i 's/ssl=0/ssl=1/' /etc/webmin/miniserv.conf
+    systemctl restart webmin
+}
 
-## 8. Docker для изоляции приложений
-print_status "Установка Docker..."
-curl -fsSL https://get.docker.com | sh
-usermod -aG docker www-data
+# Install Postfix mail server with PostfixAdmin
+install_postfix() {
+    log "Installing Postfix mail server with management panel..."
+    
+    # Install packages
+    apt install -y \
+        postfix postfix-mysql \
+        dovecot-core dovecot-imapd dovecot-lmtpd \
+        dovecot-mysql postfixadmin roundcube \
+        roundcube-mysql roundcube-plugins-extra \
+        opendkim opendkim-tools
+    
+    # Configure Postfix for MySQL
+    postconf -e "myhostname = mail.${DOMAIN}"
+    postconf -e "mydestination = localhost"
+    postconf -e "mynetworks = 127.0.0.0/8 [::ffff:127.0.0.0]/104 [::1]/128"
+    postconf -e "inet_interfaces = all"
+    postconf -e "message_size_limit = 52428800"
+    
+    # Create PostfixAdmin database
+    mysql -u root -p${MYSQL_ROOT_PASSWORD} <<EOF
+CREATE DATABASE postfixadmin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'postfixadmin'@'localhost' IDENTIFIED BY '${POSTFIX_DB_PASSWORD}';
+GRANT ALL PRIVILEGES ON postfixadmin.* TO 'postfixadmin'@'localhost';
+FLUSH PRIVILEGES;
+EOF
 
-# Docker Compose
-curl -L "https://github.com/docker/compose/releases/download/v2.23.0/docker-compose-$(uname -s)-$(uname -m)" -o /usr/local/bin/docker-compose
-chmod +x /usr/local/bin/docker-compose
+    # Configure PostfixAdmin
+    cat > /etc/postfixadmin/config.inc.php <<EOF
+<?php
+\$CONF['database_type'] = 'mysqli';
+\$CONF['database_host'] = 'localhost';
+\$CONF['database_user'] = 'postfixadmin';
+\$CONF['database_password'] = '${POSTFIX_DB_PASSWORD}';
+\$CONF['database_name'] = 'postfixadmin';
+\$CONF['setup_password'] = '$(openssl rand -base64 24)';
+\$CONF['default_aliases'] = array (
+    'abuse'      => 'abuse@${DOMAIN}',
+    'hostmaster' => 'hostmaster@${DOMAIN}',
+    'postmaster' => 'postmaster@${DOMAIN}',
+    'webmaster'  => 'webmaster@${DOMAIN}'
+);
+\$CONF['domain_path'] = 'YES';
+\$CONF['domain_in_mailbox'] = 'NO';
+?>
+EOF
 
-## 9. Мониторинг
-print_status "Установка системы мониторинга..."
-# Netdata
-bash <(curl -Ss https://my-netdata.io/kickstart.sh) --non-interactive
+    # Configure Roundcube
+    cat > /etc/roundcube/config.inc.php <<EOF
+<?php
+\$config['db_dsnw'] = 'mysql://roundcube:$(openssl rand -base64 24)@localhost/roundcubemail';
+\$config['default_host'] = 'ssl://localhost';
+\$config['smtp_server'] = 'ssl://localhost';
+\$config['smtp_port'] = 465;
+\$config['product_name'] = '${DOMAIN} Webmail';
+\$config['plugins'] = array('archive', 'zipdownload');
+?>
+EOF
 
-## 10. Резервное копирование
-print_status "Настройка резервного копирования..."
-apt install -y borgbackup
+    systemctl restart postfix dovecot
+}
 
-## 11. Создание структуры
-print_status "Создание структуры каталогов..."
-mkdir -p /opt/{apps,backups,scripts,configs}
-mkdir -p /var/www/{html,apps,logs}
+# Install Redis with optimization
+install_redis() {
+    log "Installing Redis..."
+    
+    apt install -y redis-server
+    
+    # Secure Redis
+    sed -i "s/^# requirepass .*/requirepass ${REDIS_PASSWORD}/" /etc/redis/redis.conf
+    sed -i 's/^supervised no/supervised systemd/' /etc/redis/redis.conf
+    
+    systemctl restart redis
+}
 
-## 12. Пример приложения в Docker
-print_status "Создание примеров приложений..."
+# Install Node.js and WebSocket example
+install_nodejs() {
+    log "Installing Node.js and WebSocket server..."
+    
+    apt install -y nodejs npm
+    npm install -g pm2
+    
+    # Create WebSocket server
+    mkdir -p /opt/websocket-server
+    cat > /opt/websocket-server/package.json <<EOF
+{
+  "name": "websocket-server",
+  "version": "1.0.0",
+  "dependencies": {
+    "ws": "^8.13.0"
+  }
+}
+EOF
 
-# Docker Compose для Node.js
-cat > /opt/apps/node-app/docker-compose.yml << EOL
-version: '3.8'
-services:
-  app:
-    image: node:18-alpine
-    container_name: node-app
-    working_dir: /app
-    volumes:
-      - ./app:/app
-      - /var/www/logs/node-app:/app/logs
-    ports:
-      - "3000:3000"
-    environment:
-      - NODE_ENV=production
-    restart: unless-stopped
-    networks:
-      - app-network
+    cat > /opt/websocket-server/server.js <<EOF
+const WebSocket = require('ws');
+const wss = new WebSocket.Server({ port: 3000 });
 
-networks:
-  app-network:
-    driver: bridge
-EOL
+wss.on('connection', function connection(ws) {
+    console.log('Client connected');
+    ws.on('message', function incoming(message) {
+        console.log('Received:', message.toString());
+        ws.send('Echo: ' + message);
+    });
+    ws.send('Welcome to WebSocket server!');
+});
+console.log('WebSocket server running on port 3000');
+EOF
 
-# Docker Compose для Python
-cat > /opt/apps/python-app/docker-compose.yml << EOL
-version: '3.8'
-services:
-  app:
-    image: python:3.11-slim
-    container_name: python-app
-    working_dir: /app
-    volumes:
-      - ./app:/app
-      - /var/www/logs/python-app:/app/logs
-    ports:
-      - "8000:8000"
-    environment:
-      - PYTHONUNBUFFERED=1
-    restart: unless-stopped
-    networks:
-      - app-network
+    cd /opt/websocket-server
+    npm install
+    pm2 start server.js --name "websocket-${DOMAIN}"
+    pm2 save
+    pm2 startup
+}
 
-networks:
-  app-network:
-    driver: bridge
-EOL
+# Configure firewall
+configure_firewall() {
+    log "Configuring firewall..."
+    
+    ufw --force reset
+    ufw default deny incoming
+    ufw default allow outgoing
+    
+    ufw allow 22/tcp comment 'SSH'
+    ufw allow 80/tcp comment 'HTTP'
+    ufw allow 443/tcp comment 'HTTPS'
+    ufw allow 10000/tcp comment 'Webmin'
+    ufw allow 25/tcp comment 'SMTP'
+    ufw allow 587/tcp comment 'SMTP Submission'
+    ufw allow 465/tcp comment 'SMTPS'
+    ufw allow 993/tcp comment 'IMAPS'
+    ufw allow 995/tcp comment 'POP3S'
+    ufw allow 3000/tcp comment 'WebSocket'
+    
+    ufw --force enable
+}
 
-## 13. Nginx Proxy Manager
-print_status "Установка Nginx Proxy Manager..."
-docker run -d \
-    --name nginx-proxy-manager \
-    -p 80:80 \
-    -p 81:81 \
-    -p 443:443 \
-    -v /opt/nginx-proxy-manager/data:/data \
-    -v /opt/nginx-proxy-manager/letsencrypt:/etc/letsencrypt \
-    --restart unless-stopped \
-    jc21/nginx-proxy-manager:latest
+# Configure fail2ban
+configure_fail2ban() {
+    log "Configuring fail2ban..."
+    
+    cat > /etc/fail2ban/jail.local <<EOF
+[DEFAULT]
+bantime = 3600
+findtime = 600
+maxretry = 5
 
-## 14. Скрипты управления
-print_status "Создание скриптов управления..."
+[sshd]
+enabled = true
 
-# Скрипт мониторинга
-cat > /usr/local/bin/server-status << 'EOL'
+[nginx-http-auth]
+enabled = true
+
+[postfix]
+enabled = true
+
+[dovecot]
+enabled = true
+
+[webmin-auth]
+enabled = true
+EOF
+
+    systemctl enable fail2ban
+    systemctl restart fail2ban
+}
+
+# Create admin scripts and info
+create_admin_tools() {
+    log "Creating administration tools..."
+    
+    # Server status script
+    cat > /usr/local/bin/server-status <<EOF
 #!/bin/bash
-echo "=== SYSTEM STATUS ==="
-echo "Uptime: $(uptime -p)"
-echo "Load: $(cat /proc/loadavg | awk '{print $1", "$2", "$3}')"
-echo "Memory: $(free -h | awk '/Mem:/ {print $3"/"$2}')"
-echo "Disk: $(df -h / | awk 'NR==2 {print $3"/"$2}')"
+echo "=== Server Status ==="
+echo "Uptime: \$(uptime)"
+echo "Load: \$(cat /proc/loadavg)"
+echo "Memory: \$(free -h | awk '/Mem:/ {print \$3"/"\$2}')"
+echo "Disk: \$(df -h / | awk 'NR==2 {print \$3"/"\$2}')"
 echo ""
-echo "=== SERVICES ==="
-systemctl is-active nginx mysql docker
-echo ""
-echo "=== CONTAINERS ==="
-docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
-EOL
+echo "=== Services ==="
+systemctl status nginx php8.2-fpm mysql redis postfix dovecot webmin --no-pager -l
+EOF
 
-chmod +x /usr/local/bin/server-status
+    chmod +x /usr/local/bin/server-status
 
-## 15. Финальная настройка
-print_status "Финальная настройка..."
-# Автоматические обновления
-dpkg-reconfigure -plow unattended-upgrades
+    # Create info file
+    cat > /root/server-info.txt <<EOF
+=== SERVER DEPLOYMENT COMPLETE ===
+Domain: ${DOMAIN}
+Server IP: ${SERVER_IP}
+Deployment Time: $(date)
 
-# Оптимизация ядра
-cat >> /etc/sysctl.conf << EOL
-net.core.somaxconn = 65536
-net.ipv4.tcp_max_syn_backlog = 65536
-net.core.netdev_max_backlog = 65536
-vm.swappiness = 10
-vm.vfs_cache_pressure = 50
-EOL
+=== CREDENTIALS ===
+MySQL Root: root / ${MYSQL_ROOT_PASSWORD}
+Webmin: https://${SERVER_IP}:10000 (root / ${WEBMIN_PASSWORD})
+Redis Password: ${REDIS_PASSWORD}
+PostfixAdmin DB: postfixadmin / ${POSTFIX_DB_PASSWORD}
 
-sysctl -p
+=== ACCESS URLs ===
+Webmin Panel: https://${SERVER_IP}:10000
+Roundcube Webmail: https://${SERVER_IP}/roundcube
+PostfixAdmin: https://${SERVER_IP}/postfixadmin
+Website: https://${DOMAIN}
 
-## 16. Запуск сервисов
-print_status "Запуск сервисов..."
-systemctl enable nginx mysql docker
-systemctl start nginx mysql docker
+=== SERVICES ===
+- Nginx with PHP 8.2 FPM
+- MySQL with optimization
+- Redis with authentication
+- Postfix + Dovecot Mail Server
+- Webmin Control Panel
+- Certbot SSL with auto-renewal
+- Node.js + WebSocket server
+- Fail2ban protection
 
-## 17. Вывод информации
-print_status "Установка завершена!"
-echo ""
-echo "=== ДОСТУП К ПАНЕЛЯМ ==="
-echo "🌐 CasaOS: http://${SERVER_IP}"
-echo "☁️ CloudPanel: https://${SERVER_IP}:8443"
-echo "🔧 Nginx Proxy Manager: http://${SERVER_IP}:81"
-echo "📊 Netdata: http://${SERVER_IP}:19999"
-echo ""
-echo "=== УЧЕТНЫЕ ДАННЫЕ ==="
-echo "MySQL Root: root / ${MYSQL_ROOT_PASSWORD}"
-echo "CloudPanel: admin / admin (сменить при первом входе)"
-echo "NPM Manager: admin@example.com / changeme"
-echo ""
-echo "=== РЕКОМЕНДАЦИИ ==="
-echo "1. Сразу смените все пароли по умолчанию"
-echo "2. Настройте SSL сертификаты"
-echo "3. Настройте регулярные бэкапы"
-echo "4. Включите мониторинг"
-echo ""
-echo "Лог установки: ${LOG_FILE}"
+=== NEXT STEPS ===
+1. Configure DNS for ${DOMAIN}
+2. Setup PostfixAdmin at https://${SERVER_IP}/postfixadmin
+3. Configure Roundcube webmail
+4. Create mail domains and accounts
+5. Deploy your applications
+
+EOF
+
+    chmod 600 /root/server-info.txt
+}
+
+# Main execution
+main() {
+    check_root
+    
+    echo -e "${BOLD}${GREEN}=== Complete Server Deployment ===${NC}"
+    echo -e "${BOLD}Domain:${NC} ${DOMAIN}"
+    echo -e "${BOLD}Start time:${NC} $(date)\n"
+    
+    local steps=(
+        system_setup
+        add_repositories
+        optimize_kernel
+        install_php
+        install_mysql
+        install_nginx
+        install_certbot
+        install_webmin
+        install_postfix
+        install_redis
+        install_nodejs
+        configure_firewall
+        configure_fail2ban
+        create_admin_tools
+    )
+    
+    for step in "${steps[@]}"; do
+        log "Executing: ${step}"
+        if $step; then
+            success "Completed: ${step}"
+        else
+            error "Failed: ${step}"
+        fi
+    done
+    
+    success "Server deployment completed successfully!"
+    echo -e "\n${BOLD}=== DEPLOYMENT SUMMARY ===${NC}"
+    echo -e "Check complete details: /root/server-info.txt"
+    echo -e "Webmin panel: ${BOLD}https://${SERVER_IP}:10000${NC}"
+    echo -e "PostfixAdmin: ${BOLD}https://${SERVER_IP}/postfixadmin${NC}"
+    echo -e "Webmail: ${BOLD}https://${SERVER_IP}/roundcube${NC}"
+    echo -e "\n${YELLOW}Remember to:${NC}"
+    echo -e "1. Configure DNS records"
+    echo -e "2. Setup mail accounts in PostfixAdmin"
+    echo -e "3. Change default passwords"
+    echo -e "4. Setup monitoring and backups\n"
+}
+
+# Run main function
+main "$@" 2>&1 | tee -a "$LOG_FILE"
